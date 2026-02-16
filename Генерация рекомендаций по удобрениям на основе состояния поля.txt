@@ -1,0 +1,311 @@
+pip install torch pytorch-lightning pandas numpy matplotlib seaborn scikit-learn optuna shap
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from matplotlib.patches import Patch
+import warnings
+warnings.filterwarnings('ignore')
+
+# PyTorch
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader, random_split, TensorDataset
+
+# PyTorch Lightning
+import pytorch_lightning as pl
+from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint, LearningRateMonitor
+from pytorch_lightning.loggers import TensorBoardLogger
+
+# Sklearn
+from sklearn.preprocessing import StandardScaler, MinMaxScaler
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.inspection import permutation_importance
+
+# Optuna для оптимизации гиперпараметров
+import optuna
+from optuna.integration import PyTorchLightningPruningCallback
+
+# SHAP для интерпретации
+import shap
+
+# Настройка random seed
+pl.seed_everything(42)
+torch.set_num_threads(4)
+def generate_soil_fertilizer_data(n_samples=10000, n_crops=5, n_soil_types=4):
+    """
+    Генерация синтетических данных о состоянии почвы и рекомендациях по удобрениям
+    
+    Входные параметры (состояние почвы):
+    - pH: кислотность почвы (0-14)
+    - N: содержание азота (mg/kg)
+    - P: содержание фосфора (mg/kg)
+    - K: содержание калия (mg/kg)
+    - OM: органическое вещество (%)
+    - Moisture: влажность почвы (%)
+    - CEC: емкость катионного обмена (cmol/kg)
+    - Sand: содержание песка (%)
+    - Clay: содержание глины (%)
+    - EC: электропроводность (dS/m)
+    
+    Выходные параметры (рекомендации):
+    - N_rate: рекомендуемая доза азота (kg/ha)
+    - P_rate: рекомендуемая доза фосфора (kg/ha)
+    - K_rate: рекомендуемая доза калия (kg/ha)
+    - Organic_rate: рекомендуемая доза органики (t/ha)
+    - Lime_rate: рекомендуемая доза извести (kg/ha) для коррекции pH
+    """
+    np.random.seed(42)
+    
+    # Генерация входных данных
+    data = []
+    
+    for crop_id in range(n_crops):
+        for soil_type in range(n_soil_types):
+            # Количество образцов для данной комбинации
+            n_samples_per_group = n_samples // (n_crops * n_soil_types)
+            
+            for _ in range(n_samples_per_group):
+                # Базовые параметры в зависимости от типа почвы
+                if soil_type == 0:  # Песчаная почва
+                    pH_base = np.random.normal(6.0, 0.5)
+                    N_base = np.random.normal(30, 10)
+                    P_base = np.random.normal(15, 5)
+                    K_base = np.random.normal(80, 20)
+                    OM_base = np.random.normal(1.5, 0.5)
+                    moisture_base = np.random.normal(15, 5)
+                    CEC_base = np.random.normal(5, 2)
+                    sand_base = np.random.normal(85, 5)
+                    clay_base = np.random.normal(5, 2)
+                    EC_base = np.random.normal(0.5, 0.2)
+                    
+                elif soil_type == 1:  # Суглинистая почва
+                    pH_base = np.random.normal(6.5, 0.4)
+                    N_base = np.random.normal(60, 15)
+                    P_base = np.random.normal(30, 8)
+                    K_base = np.random.normal(150, 30)
+                    OM_base = np.random.normal(3.0, 0.8)
+                    moisture_base = np.random.normal(25, 5)
+                    CEC_base = np.random.normal(15, 3)
+                    sand_base = np.random.normal(40, 10)
+                    clay_base = np.random.normal(20, 5)
+                    EC_base = np.random.normal(1.0, 0.3)
+                    
+                elif soil_type == 2:  # Глинистая почва
+                    pH_base = np.random.normal(7.0, 0.6)
+                    N_base = np.random.normal(80, 20)
+                    P_base = np.random.normal(40, 10)
+                    K_base = np.random.normal(250, 50)
+                    OM_base = np.random.normal(4.5, 1.0)
+                    moisture_base = np.random.normal(35, 8)
+                    CEC_base = np.random.normal(30, 5)
+                    sand_base = np.random.normal(20, 5)
+                    clay_base = np.random.normal(50, 10)
+                    EC_base = np.random.normal(1.8, 0.4)
+                    
+                else:  # Торфяная почва
+                    pH_base = np.random.normal(5.0, 0.7)
+                    N_base = np.random.normal(120, 30)
+                    P_base = np.random.normal(20, 8)
+                    K_base = np.random.normal(50, 15)
+                    OM_base = np.random.normal(30, 10)
+                    moisture_base = np.random.normal(60, 15)
+                    CEC_base = np.random.normal(100, 20)
+                    sand_base = np.random.normal(10, 3)
+                    clay_base = np.random.normal(5, 2)
+                    EC_base = np.random.normal(0.3, 0.1)
+                
+                # Добавляем случайный шум
+                pH = np.clip(pH_base + np.random.normal(0, 0.1), 4.0, 8.5)
+                N = np.maximum(0, N_base + np.random.normal(0, 5))
+                P = np.maximum(0, P_base + np.random.normal(0, 3))
+                K = np.maximum(0, K_base + np.random.normal(0, 10))
+                OM = np.maximum(0, OM_base + np.random.normal(0, 0.5))
+                moisture = np.clip(moisture_base + np.random.normal(0, 2), 5, 80)
+                CEC = np.maximum(1, CEC_base + np.random.normal(0, 2))
+                sand = np.clip(sand_base + np.random.normal(0, 2), 0, 100)
+                clay = np.clip(clay_base + np.random.normal(0, 2), 0, 100)
+                EC = np.maximum(0.1, EC_base + np.random.normal(0, 0.1))
+                
+                # Расчет рекомендаций на основе состояния почвы и культуры
+                # Целевые значения для оптимального роста
+                if crop_id == 0:  # Кукуруза
+                    target_N = 150
+                    target_P = 60
+                    target_K = 200
+                    target_pH = 6.5
+                elif crop_id == 1:  # Пшеница
+                    target_N = 120
+                    target_P = 50
+                    target_K = 150
+                    target_pH = 6.8
+                elif crop_id == 2:  # Соя
+                    target_N = 50  # Фиксирует азот
+                    target_P = 70
+                    target_K = 180
+                    target_pH = 6.3
+                elif crop_id == 3:  # Подсолнечник
+                    target_N = 100
+                    target_P = 80
+                    target_K = 250
+                    target_pH = 6.7
+                else:  # Картофель
+                    target_N = 180
+                    target_P = 100
+                    target_K = 300
+                    target_pH = 5.8
+                
+                # Расчет дефицита питательных веществ
+                N_deficit = max(0, target_N - N)
+                P_deficit = max(0, target_P - P)
+                K_deficit = max(0, target_K - K)
+                
+                # Коррекция на основе CEC и органического вещества
+                cec_factor = CEC / 20  # Нормализация
+                om_factor = OM / 3
+                
+                # Рекомендуемые дозы с учетом эффективности усвоения
+                N_rate = N_deficit * (0.7 + 0.1 * np.random.random()) * (1 - 0.2 * (sand/100))
+                P_rate = P_deficit * (0.5 + 0.1 * np.random.random()) * (1 + 0.1 * (clay/100))
+                K_rate = K_deficit * (0.8 + 0.1 * np.random.random()) * cec_factor
+                
+                # Органические удобрения (компенсируют недостаток органики)
+                if OM < 2.0:
+                    organic_rate = (2.5 - OM) * 5 * (1 + 0.3 * np.random.random())
+                else:
+                    organic_rate = max(0, (3.0 - OM)) * 3 * (1 + 0.3 * np.random.random())
+                
+                # Известь для коррекции pH
+                if pH < target_pH - 0.3:
+                    lime_rate = (target_pH - pH) * 1000 * (1 - clay/200) * (1 + 0.2 * np.random.random())
+                else:
+                    lime_rate = 0
+                
+                data.append({
+                    # Входные признаки
+                    'pH': pH,
+                    'N': N,
+                    'P': P,
+                    'K': K,
+                    'OM': OM,
+                    'Moisture': moisture,
+                    'CEC': CEC,
+                    'Sand': sand,
+                    'Clay': clay,
+                    'EC': EC,
+                    'Crop_Type': crop_id,
+                    'Soil_Type': soil_type,
+                    
+                    # Выходные рекомендации
+                    'N_Rate': N_rate,
+                    'P_Rate': P_rate,
+                    'K_Rate': K_rate,
+                    'Organic_Rate': organic_rate,
+                    'Lime_Rate': lime_rate
+                })
+    
+    df = pd.DataFrame(data)
+    return df
+
+# Генерация данных
+df = generate_soil_fertilizer_data(n_samples=10000)
+print(f"Размер данных: {df.shape}")
+print(f"\nКолонки: {df.columns.tolist()}")
+print(f"\nСтатистика по входным параметрам:")
+print(df[['pH', 'N', 'P', 'K', 'OM', 'Moisture', 'CEC', 'Sand', 'Clay', 'EC']].describe())
+print(f"\nСтатистика по рекомендациям:")
+print(df[['N_Rate', 'P_Rate', 'K_Rate', 'Organic_Rate', 'Lime_Rate']].describe())
+def analyze_soil_data(df):
+    """
+    Визуализация и анализ данных о почве
+    """
+    fig = plt.figure(figsize=(20, 15))
+    
+    # 1. Распределение входных параметров
+    ax1 = plt.subplot(3, 3, 1)
+    soil_params = ['pH', 'N', 'P', 'K', 'OM', 'Moisture']
+    df[soil_params].hist(ax=ax1, bins=30, alpha=0.7)
+    ax1.set_title('Распределение параметров почвы')
+    ax1.set_xlabel('Значение')
+    ax1.set_ylabel('Частота')
+    
+    # 2. Корреляционная матрица
+    ax2 = plt.subplot(3, 3, 2)
+    corr_features = ['pH', 'N', 'P', 'K', 'OM', 'Moisture', 'CEC', 'Sand', 'Clay', 'EC']
+    corr_matrix = df[corr_features].corr()
+    sns.heatmap(corr_matrix, annot=True, fmt='.2f', cmap='coolwarm', 
+                xticklabels=corr_features, yticklabels=corr_features, ax=ax2)
+    ax2.set_title('Корреляционная матрица параметров почвы')
+    
+    # 3. Зависимость рекомендаций от типа почвы
+    ax3 = plt.subplot(3, 3, 3)
+    soil_types = ['Песчаная', 'Суглинистая', 'Глинистая', 'Торфяная']
+    recommendations = df.groupby('Soil_Type')[['N_Rate', 'P_Rate', 'K_Rate']].mean()
+    recommendations.index = soil_types
+    recommendations.plot(kind='bar', ax=ax3)
+    ax3.set_title('Средние рекомендации по типам почв')
+    ax3.set_xlabel('Тип почвы')
+    ax3.set_ylabel('Доза удобрений (kg/ha)')
+    ax3.legend(title='Удобрение')
+    ax3.tick_params(axis='x', rotation=45)
+    
+    # 4. Зависимость от pH
+    ax4 = plt.subplot(3, 3, 4)
+    df_ph_groups = df.groupby(pd.cut(df['pH'], bins=10))['Lime_Rate'].mean()
+    ax4.plot(df_ph_groups.index.astype(str), df_ph_groups.values, marker='o')
+    ax4.set_title('Зависимость рекомендаций извести от pH')
+    ax4.set_xlabel('pH')
+    ax4.set_ylabel('Рекомендация извести (kg/ha)')
+    ax4.tick_params(axis='x', rotation=45)
+    
+    # 5. Scatter plot матрица
+    ax5 = plt.subplot(3, 3, 5)
+    scatter_data = df[['N', 'P', 'K', 'N_Rate', 'P_Rate', 'K_Rate']].sample(500)
+    pd.plotting.scatter_matrix(scatter_data, alpha=0.5, figsize=(10, 10), ax=ax5)
+    ax5.set_title('Матрица рассеяния для N, P, K')
+    
+    # 6. Распределение рекомендаций по культурам
+    ax6 = plt.subplot(3, 3, 6)
+    crop_types = ['Кукуруза', 'Пшеница', 'Соя', 'Подсолнечник', 'Картофель']
+    crop_recs = df.groupby('Crop_Type')[['N_Rate', 'P_Rate', 'K_Rate']].mean()
+    crop_recs.index = crop_types
+    crop_recs.plot(kind='bar', ax=ax6)
+    ax6.set_title('Средние рекомендации по культурам')
+    ax6.set_xlabel('Культура')
+    ax6.set_ylabel('Доза удобрений (kg/ha)')
+    ax6.legend(title='Удобрение')
+    ax6.tick_params(axis='x', rotation=45)
+    
+    # 7. Boxplot рекомендаций
+    ax7 = plt.subplot(3, 3, 7)
+    df[['N_Rate', 'P_Rate', 'K_Rate', 'Organic_Rate', 'Lime_Rate']].boxplot(ax=ax7)
+    ax7.set_title('Boxplot рекомендаций удобрений')
+    ax7.set_xlabel('Тип удобрения')
+    ax7.set_ylabel('Доза')
+    ax7.tick_params(axis='x', rotation=45)
+    
+    # 8. 3D scatter plot
+    ax8 = plt.subplot(3, 3, 8, projection='3d')
+    sample_df = df.sample(500)
+    scatter = ax8.scatter(sample_df['N'], sample_df['P'], sample_df['K'], 
+                         c=sample_df['N_Rate'], cmap='viridis', alpha=0.6)
+    ax8.set_xlabel('N в почве')
+    ax8.set_ylabel('P в почве')
+    ax8.set_zlabel('K в почве')
+    ax8.set_title('Зависимость рекомендации N от содержания N,P,K')
+    plt.colorbar(scatter, ax=ax8, label='Рекомендация N')
+    
+    # 9. Тепловая карта соотношений
+    ax9 = plt.subplot(3, 3, 9)
+    ratios = df[['N/P', 'N/K', 'P/K']] = df.eval('N/P N/K P/K'.replace(' ', '\n'))
+    ratio_corr = df[['N_Rate', 'P_Rate', 'K_Rate', 'N/P', 'N/K', 'P/K']].corr()
+    sns.heatmap(ratio_corr.iloc[:3, 3:], annot=True, fmt='.2f', cmap='RdBu_r', 
+                xticklabels=['N/P', 'N/K', 'P/K'], yticklabels=['N_Rate', 'P_Rate', 'K_Rate'], ax=ax9)
+    ax9.set_title('Корреляция рекомендаций с соотношениями')
+    
+    plt.tight_layout()
+    plt.show()
+
+analyze_soil_data(df)

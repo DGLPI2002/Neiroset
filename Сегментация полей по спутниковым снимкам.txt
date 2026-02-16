@@ -1,0 +1,341 @@
+pip install torch torchvision pytorch-lightning segmentation-models-pytorch albumentations rasterio geopandas shapely fiona matplotlib seaborn scikit-learn opencv-python tifffile
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from matplotlib.patches import Patch
+from matplotlib.colors import LinearSegmentedColormap
+import warnings
+warnings.filterwarnings('ignore')
+
+# PyTorch
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader, random_split
+import torch.nn.functional as F
+
+# PyTorch Lightning
+import pytorch_lightning as pl
+from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping, LearningRateMonitor
+from pytorch_lightning.loggers import TensorBoardLogger
+
+# Segmentation models
+import segmentation_models_pytorch as smp
+
+# Augmentations
+import albumentations as A
+from albumentations.pytorch import ToTensorV2
+
+# Для работы с геоданными
+import rasterio
+from rasterio.plot import show
+import geopandas as gpd
+from shapely.geometry import box, Polygon, MultiPolygon
+
+# Метрики
+from sklearn.metrics import confusion_matrix, jaccard_score, f1_score
+import cv2
+
+# Настройка random seed
+pl.seed_everything(42)
+torch.set_num_threads(4)
+def generate_synthetic_field_data(num_images=100, img_size=256, num_fields_range=(3, 10)):
+    """
+    Генерация синтетических спутниковых снимков с полями
+    """
+    np.random.seed(42)
+    
+    images = []
+    masks = []
+    
+    for img_idx in range(num_images):
+        # Создаем базовое изображение (фон)
+        image = np.random.normal(0.3, 0.1, (img_size, img_size, 3))
+        
+        # Добавляем текстуру почвы
+        soil_texture = np.random.normal(0, 0.05, (img_size, img_size))
+        image[:, :, 0] += soil_texture
+        image[:, :, 1] += soil_texture * 0.8
+        image[:, :, 2] += soil_texture * 0.6
+        
+        # Создаем маску (1 - поле, 0 - не поле)
+        mask = np.zeros((img_size, img_size), dtype=np.uint8)
+        
+        # Генерируем случайное количество полей
+        num_fields = np.random.randint(num_fields_range[0], num_fields_range[1])
+        
+        for field_idx in range(num_fields):
+            # Случайные параметры поля
+            center_x = np.random.randint(50, img_size-50)
+            center_y = np.random.randint(50, img_size-50)
+            
+            # Размер и форма поля
+            width = np.random.randint(30, 80)
+            height = np.random.randint(30, 80)
+            angle = np.random.randint(0, 180)
+            
+            # Создаем эллиптическое поле
+            y, x = np.ogrid[:img_size, :img_size]
+            x_rot = (x - center_x) * np.cos(np.radians(angle)) + (y - center_y) * np.sin(np.radians(angle))
+            y_rot = -(x - center_x) * np.sin(np.radians(angle)) + (y - center_y) * np.cos(np.radians(angle))
+            
+            field_mask = ((x_rot / (width/2))**2 + (y_rot / (height/2))**2) <= 1
+            
+            # Добавляем поле в маску
+            mask[field_mask] = 1
+            
+            # Добавляем вариативность в изображение (разные культуры)
+            if field_mask.any():
+                # Разный спектральный отклик для разных полей
+                crop_type = np.random.choice(['corn', 'wheat', 'soybean'])
+                if crop_type == 'corn':
+                    image[field_mask, 0] += np.random.normal(0.3, 0.1)  # NIR-like
+                    image[field_mask, 1] += np.random.normal(0.4, 0.1)  # Red
+                elif crop_type == 'wheat':
+                    image[field_mask, 0] += np.random.normal(0.4, 0.1)
+                    image[field_mask, 1] += np.random.normal(0.3, 0.1)
+                else:  # soybean
+                    image[field_mask, 0] += np.random.normal(0.35, 0.1)
+                    image[field_mask, 1] += np.random.normal(0.35, 0.1)
+        
+        # Добавляем шум
+        image += np.random.normal(0, 0.05, image.shape)
+        
+        # Нормализуем
+        image = np.clip(image, 0, 1)
+        
+        images.append(image)
+        masks.append(mask)
+    
+    return np.array(images, dtype=np.float32), np.array(masks, dtype=np.uint8)
+
+# Генерация данных
+X, y = generate_synthetic_field_data(num_images=200, img_size=256)
+print(f"Размер данных: X {X.shape}, y {y.shape}")
+print(f"Уникальные значения в масках: {np.unique(y)}")
+def visualize_samples(images, masks, num_samples=5):
+    """
+    Визуализация исходных изображений и масок
+    """
+    fig, axes = plt.subplots(num_samples, 3, figsize=(15, 5*num_samples))
+    
+    for i in range(num_samples):
+        idx = np.random.randint(len(images))
+        
+        # Исходное изображение
+        axes[i, 0].imshow(images[idx])
+        axes[i, 0].set_title(f'Спутниковый снимок #{idx}')
+        axes[i, 0].axis('off')
+        
+        # Маска полей
+        axes[i, 1].imshow(masks[idx], cmap='viridis')
+        axes[i, 1].set_title('Маска полей')
+        axes[i, 1].axis('off')
+        
+        # Наложение
+        overlay = images[idx].copy()
+        overlay[:, :, 0] = np.maximum(overlay[:, :, 0], masks[idx] * 0.5)
+        axes[i, 2].imshow(overlay)
+        axes[i, 2].set_title('Наложение')
+        axes[i, 2].axis('off')
+    
+    plt.tight_layout()
+    plt.show()
+
+visualize_samples(X, y)
+class FieldSegmentationDataset(Dataset):
+    """
+    Датасет для сегментации полей
+    """
+    def __init__(self, images, masks, transform=None, normalize=True):
+        self.images = images
+        self.masks = masks
+        self.transform = transform
+        self.normalize = normalize
+        
+        # Статистика для нормализации (можно вычислить из данных)
+        self.mean = [0.485, 0.456, 0.406]  # ImageNet stats
+        self.std = [0.229, 0.224, 0.225]
+    
+    def __len__(self):
+        return len(self.images)
+    
+    def __getitem__(self, idx):
+        image = self.images[idx].copy()
+        mask = self.masks[idx].copy()
+        
+        # Применяем аугментации
+        if self.transform:
+            augmented = self.transform(image=image, mask=mask)
+            image = augmented['image']
+            mask = augmented['mask']
+        else:
+            # Конвертируем в тензор без аугментаций
+            image = torch.from_numpy(image).permute(2, 0, 1).float()
+            mask = torch.from_numpy(mask).long()
+        
+        # Нормализация
+        if self.normalize:
+            for t, m, s in zip(image, self.mean, self.std):
+                t.sub_(m).div_(s)
+        
+        return image, mask
+
+def get_training_augmentation():
+    """
+    Аугментации для обучения
+    """
+    return A.Compose([
+        A.RandomRotate90(p=0.5),
+        A.Flip(p=0.5),
+        A.Transpose(p=0.5),
+        A.OneOf([
+            A.ElasticTransform(alpha=120, sigma=120 * 0.05, alpha_affine=120 * 0.03, p=0.5),
+            A.GridDistortion(p=0.5),
+            A.OpticalDistortion(distort_limit=2, shift_limit=0.5, p=0.5),
+        ], p=0.5),
+        A.OneOf([
+            A.GaussNoise(var_limit=(0.01, 0.05), p=0.5),
+            A.GaussianBlur(blur_limit=(3, 5), p=0.5),
+            A.MotionBlur(blur_limit=5, p=0.5),
+        ], p=0.5),
+        A.OneOf([
+            A.RandomBrightnessContrast(brightness_limit=0.2, contrast_limit=0.2, p=0.5),
+            A.HueSaturationValue(hue_shift_limit=10, sat_shift_limit=20, val_shift_limit=10, p=0.5),
+            A.CLAHE(clip_limit=2.0, tile_grid_size=(8, 8), p=0.5),
+        ], p=0.5),
+        A.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        ToTensorV2(),
+    ])
+
+def get_validation_augmentation():
+    """
+    Аугментации для валидации (только нормализация)
+    """
+    return A.Compose([
+        A.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        ToTensorV2(),
+    ])
+class SegmentationMetrics:
+    """
+    Класс для расчета метрик сегментации
+    """
+    def __init__(self, num_classes=2, ignore_index=None):
+        self.num_classes = num_classes
+        self.ignore_index = ignore_index
+    
+    def compute_iou(self, preds, targets):
+        """
+        Вычисление IoU (Intersection over Union)
+        """
+        ious = []
+        for cls in range(self.num_classes):
+            pred_cls = (preds == cls)
+            target_cls = (targets == cls)
+            
+            intersection = (pred_cls & target_cls).sum().item()
+            union = (pred_cls | target_cls).sum().item()
+            
+            if union == 0:
+                ious.append(float('nan'))
+            else:
+                ious.append(intersection / union)
+        
+        return ious
+    
+    def compute_precision_recall_f1(self, preds, targets):
+        """
+        Вычисление Precision, Recall и F1-score
+        """
+        precisions = []
+        recalls = []
+        f1_scores = []
+        
+        for cls in range(self.num_classes):
+            pred_cls = (preds == cls)
+            target_cls = (targets == cls)
+            
+            tp = (pred_cls & target_cls).sum().item()
+            fp = (pred_cls & ~target_cls).sum().item()
+            fn = (~pred_cls & target_cls).sum().item()
+            
+            precision = tp / (tp + fp) if (tp + fp) > 0 else 0
+            recall = tp / (tp + fn) if (tp + fn) > 0 else 0
+            f1 = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
+            
+            precisions.append(precision)
+            recalls.append(recall)
+            f1_scores.append(f1)
+        
+        return precisions, recalls, f1_scores
+    
+    def compute_accuracy(self, preds, targets):
+        """
+        Вычисление pixel accuracy
+        """
+        correct = (preds == targets).sum().item()
+        total = targets.numel()
+        
+        return correct / total
+    
+    def print_metrics(self, preds, targets, phase='Validation'):
+        """
+        Печать всех метрик
+        """
+        ious = self.compute_iou(preds, targets)
+        precisions, recalls, f1_scores = self.compute_precision_recall_f1(preds, targets)
+        accuracy = self.compute_accuracy(preds, targets)
+        
+        print(f"\n{'='*50}")
+        print(f"{phase} Metrics:")
+        print(f"{'='*50}")
+        
+        for cls in range(self.num_classes):
+            cls_name = 'Background' if cls == 0 else 'Field'
+            print(f"\n{cls_name}:")
+            print(f"  IoU: {ious[cls]:.4f}")
+            print(f"  Precision: {precisions[cls]:.4f}")
+            print(f"  Recall: {recalls[cls]:.4f}")
+            print(f"  F1-Score: {f1_scores[cls]:.4f}")
+        
+        print(f"\nMean IoU: {np.nanmean(ious):.4f}")
+        print(f"Mean F1: {np.mean(f1_scores):.4f}")
+        print(f"Pixel Accuracy: {accuracy:.4f}")
+        
+        return {
+            'iou': ious,
+            'mean_iou': np.nanmean(ious),
+            'precision': precisions,
+            'recall': recalls,
+            'f1': f1_scores,
+            'accuracy': accuracy
+        }
+
+def dice_coefficient(preds, targets, smooth=1e-6):
+    """
+    Dice coefficient (F1-score для сегментации)
+    """
+    preds = preds.contiguous().view(-1)
+    targets = targets.contiguous().view(-1)
+    
+    intersection = (preds * targets).sum()
+    dice = (2. * intersection + smooth) / (preds.sum() + targets.sum() + smooth)
+    
+    return dice
+
+def iou_score(preds, targets, smooth=1e-6):
+    """
+    IoU Score (Jaccard Index)
+    """
+    preds = preds.contiguous().view(-1)
+    targets = targets.contiguous().view(-1)
+    
+    intersection = (preds * targets).sum()
+    total = (preds + targets).sum()
+    union = total - intersection
+    
+    iou = (intersection + smooth) / (union + smooth)
+    
+    return iou
